@@ -10,29 +10,33 @@ APP=$(find app -maxdepth 3 -name '*.app' -type d | head -1)
 EXE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
 echo "app: $APP  exe: $EXE  built with Xcode $(plutil -extract DTXcode raw "$APP/Info.plist") / $(plutil -extract DTSDKName raw "$APP/Info.plist")"
 
-# Newest iOS runtime on this image, and the newest iPhones it supports
-
-read RT RTNAME < <(xcrun simctl list runtimes -j | python3 -c '
-import json,sys
-rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]
-r=max(rs,key=lambda r:[int(x) for x in r["version"].split(".")]); print(r["identifier"], r["name"].replace(" ","_"))')
-# Newest iPhones = highest minRuntimeVersion among iPhone types this runtime supports.
+# Newest iOS version on this image, then the N newest iPhones that run it.
+# A version can come as several runtimes (27.2 has a separate one just for
+# iPhone Duo), so each device keeps the runtime that supports it.
+# Newest iPhone = highest minRuntimeVersion. Output: runtime|devicetype|name|version
 DEVS=()
-while IFS= read -r line; do DEVS+=("$line"); done < <(python3 - "$RT" "$N" <<'PY'
+while IFS= read -r line; do DEVS+=("$line"); done < <(python3 - "$N" <<'PY'
 import json,subprocess,sys
-rt,n=sys.argv[1],int(sys.argv[2])
+n=int(sys.argv[1])
 J=lambda *a: json.loads(subprocess.check_output(["xcrun","simctl","list",*a,"-j"]))
-sup={d["identifier"] for r in J("runtimes")["runtimes"] if r["identifier"]==rt for d in r["supportedDeviceTypes"]}
-ph=[d for d in J("devicetypes")["devicetypes"] if d.get("productFamily")=="iPhone" and d["identifier"] in sup]
-ph.sort(key=lambda d:(d.get("minRuntimeVersion",0),d["name"]),reverse=True)
-for d in ph[:n]: print(d["identifier"]+"|"+d["name"])
+V=lambda r:[int(x) for x in r["version"].split(".")]
+rs=[r for r in J("runtimes")["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]
+top=max(V(r) for r in rs); rs=[r for r in rs if V(r)==top]
+types={d["identifier"]:d for d in J("devicetypes")["devicetypes"] if d.get("productFamily")=="iPhone"}
+seen={}
+for r in rs:
+    for d in r["supportedDeviceTypes"]:
+        if d["identifier"] in types and d["identifier"] not in seen:
+            seen[d["identifier"]]=(r,types[d["identifier"]])
+ph=sorted(seen.values(),key=lambda x:(x[1].get("minRuntimeVersion",0),x[1]["name"]),reverse=True)
+for r,d in ph[:n]: print("|".join([r["identifier"],d["identifier"],d["name"],"iOS_"+r["version"]]))
 PY
 )
-echo "runtime: $RTNAME   devices: ${DEVS[*]#*|}"
+echo "testing on: $(printf '%s, ' "${DEVS[@]}" | awk -F'|' 'BEGIN{RS=", "}{printf "%s %s; ", $3, $4}')"
 
 fail=0; summary=""
 for d in "${DEVS[@]}"; do
-  TYPE=${d%%|*}; NAME=${d#*|}; TAG="${NAME// /_}_$RTNAME"
+  IFS='|' read -r RT TYPE NAME RTNAME <<< "$d"; TAG="${NAME// /_}_$RTNAME"
   U=$(xcrun simctl create "t-$TAG" "$TYPE" "$RT")
   xcrun simctl boot "$U"; xcrun simctl bootstatus "$U" -b >/dev/null
   xcrun simctl install "$U" "$APP" || { echo "::error::$NAME: install failed"; fail=1; summary+="FAIL $NAME $RTNAME (install)\n"; continue; }
@@ -54,6 +58,10 @@ for d in "${DEVS[@]}"; do
     if [ -n "$crash" ] || [ "$alive" -eq 0 ]; then
       ok=0; echo "::error::$NAME on $RTNAME: app is not running ${SETTLE}s after launch $round"
       for c in $crash; do cp "$c" out/; grep -m5 -E 'NoSceneLifecycle|"exception"|EXC_|abort' "$c" | head -5; done
+      xcrun simctl spawn "$U" log show --last 2m --style compact \
+        --predicate "process == \"$EXE\" OR (process == \"SpringBoard\" AND eventMessage CONTAINS \"$BID\")" \
+        > "out/${TAG}_log.txt" 2>&1
+      grep -i -m8 -E 'scene|terminat|crash|exception|fatal|abort' "out/${TAG}_log.txt" | cut -c1-240
       break
     fi
     xcrun simctl terminate "$U" "$BID" >/dev/null 2>&1; sleep 2
