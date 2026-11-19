@@ -11,16 +11,23 @@ EXE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
 echo "app: $APP  exe: $EXE  built with Xcode $(plutil -extract DTXcode raw "$APP/Info.plist") / $(plutil -extract DTSDKName raw "$APP/Info.plist")"
 
 # Newest iOS runtime on this image, and the newest iPhones it supports
-# (Apple lists device types oldest -> newest).
+
 read RT RTNAME < <(xcrun simctl list runtimes -j | python3 -c '
 import json,sys
 rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]
 r=max(rs,key=lambda r:[int(x) for x in r["version"].split(".")]); print(r["identifier"], r["name"].replace(" ","_"))')
-mapfile -t DEVS < <(xcrun simctl list runtimes -j | python3 -c '
-import json,sys
-r=[r for r in json.load(sys.stdin)["runtimes"] if r["identifier"]=="'"$RT"'"][0]
-ph=[d for d in r["supportedDeviceTypes"] if d["productFamily"]=="iPhone"]
-for d in ph[-'"$N"':]: print(d["identifier"]+"|"+d["name"])')
+# Newest iPhones = highest minRuntimeVersion among iPhone types this runtime supports.
+DEVS=()
+while IFS= read -r line; do DEVS+=("$line"); done < <(python3 - "$RT" "$N" <<'PY'
+import json,subprocess,sys
+rt,n=sys.argv[1],int(sys.argv[2])
+J=lambda *a: json.loads(subprocess.check_output(["xcrun","simctl","list",*a,"-j"]))
+sup={d["identifier"] for r in J("runtimes")["runtimes"] if r["identifier"]==rt for d in r["supportedDeviceTypes"]}
+ph=[d for d in J("devicetypes")["devicetypes"] if d.get("productFamily")=="iPhone" and d["identifier"] in sup]
+ph.sort(key=lambda d:(d.get("minRuntimeVersion",0),d["name"]),reverse=True)
+for d in ph[:n]: print(d["identifier"]+"|"+d["name"])
+PY
+)
 echo "runtime: $RTNAME   devices: ${DEVS[*]#*|}"
 
 fail=0; summary=""
@@ -29,6 +36,13 @@ for d in "${DEVS[@]}"; do
   U=$(xcrun simctl create "t-$TAG" "$TYPE" "$RT")
   xcrun simctl boot "$U"; xcrun simctl bootstatus "$U" -b >/dev/null
   xcrun simctl install "$U" "$APP" || { echo "::error::$NAME: install failed"; fail=1; summary+="FAIL $NAME $RTNAME (install)\n"; continue; }
+  # Older "simulator" EAS builds crash ON PURPOSE once, 5 s after first launch,
+  # to prove Sentry works (EXPO_PUBLIC_SENTRY_TEST_CRASH). Mark that as already
+  # done so only a real crash fails the test. The gate itself uses the clean
+  # "launchtest" profile, which has no test crash.
+  DATA=$(xcrun simctl get_app_container "$U" "$BID" data)
+  mkdir -p "$DATA/Library/Application Support/$BID/RCTAsyncLocalStorage_V1"
+  echo '{"sentryTestCrashDone":"1"}' > "$DATA/Library/Application Support/$BID/RCTAsyncLocalStorage_V1/manifest.json"
   ok=1
   for round in 1 2; do   # cold launch, then a second cold relaunch
     touch /tmp/mark
@@ -48,5 +62,5 @@ for d in "${DEVS[@]}"; do
   xcrun simctl shutdown "$U"; xcrun simctl delete "$U"
 done
 [ ${#DEVS[@]} -gt 0 ] || { echo "::error::no iPhone simulators found"; fail=1; }
-printf "$summary" | tee out/summary.txt; printf "$summary" >> "$GITHUB_STEP_SUMMARY"
+printf "$summary" | tee out/summary.txt; printf "$summary" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 exit $fail
