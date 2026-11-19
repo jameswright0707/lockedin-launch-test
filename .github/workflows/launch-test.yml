@@ -1,0 +1,27 @@
+name: launch-test
+run-name: launch-test ${{ inputs.label }}
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:   { description: "URL of an EAS simulator build (.tar.gz containing the .app)", required: true }
+      label:     { description: "Tag for this run, e.g. the git commit", required: true }
+      bundle_id: { description: "Bundle id", default: "com.lockedin.mobileapp" }
+jobs:
+  newest-ios:
+    # Newest Xcode image = newest iOS runtime and newest iPhone models.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash test.sh "${{ inputs.app_url }}" "${{ inputs.bundle_id }}" newest 4
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: newest-ios, path: out/, if-no-files-found: ignore }
+  current-ios:
+    # The iOS most users are still on.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash test.sh "${{ inputs.app_url }}" "${{ inputs.bundle_id }}" newest 1
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: current-ios, path: out/, if-no-files-found: ignore }
