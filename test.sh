@@ -57,7 +57,14 @@ for d in "${DEVS[@]}"; do
     xcrun simctl io "$U" screenshot "out/${TAG}_launch$round.png" >/dev/null 2>&1
     if [ -n "$crash" ] || [ "$alive" -eq 0 ]; then
       ok=0; echo "::error::$NAME on $RTNAME: app is not running ${SETTLE}s after launch $round"
-      for c in $crash; do cp "$c" out/; grep -m5 -E 'NoSceneLifecycle|"exception"|EXC_|abort' "$c" | head -5; done
+      for c in $crash; do cp "$c" out/; python3 - "$c" <<'PY'
+import json,sys
+t=open(sys.argv[1]).read(); body=json.loads(t[t.index("\n")+1:])
+ex=body.get("exception",{}); th=next((x for x in body.get("threads",[]) if x.get("triggered")),{})
+syms=[f.get("symbol") for f in th.get("frames",[]) if f.get("symbol")][:6]
+print("CRASH:", ex.get("type"), ex.get("signal",""), "|", " <- ".join(syms))
+PY
+      done
       xcrun simctl spawn "$U" log show --last 2m --style compact \
         --predicate "process == \"$EXE\" OR (process == \"SpringBoard\" AND eventMessage CONTAINS \"$BID\")" \
         > "out/${TAG}_log.txt" 2>&1
